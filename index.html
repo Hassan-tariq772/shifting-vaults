@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shifting Vaults</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/ethers/6.13.4/ethers.umd.min.js"></script>
+<style>
+  :root { --bg:#0d0d14; --panel:#16162a; --line:#2c2c4a; --gold:#ffcc33; --text:#e8e8f0; --dim:#8a8aa8; --blue:#3d5afe; --red:#ff4d5e; --green:#3ddc84; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family: "Courier New", monospace; }
+  header { display:flex; align-items:center; justify-content:space-between; padding:12px 20px; border-bottom:2px solid var(--line); }
+  h1 { margin:0; font-size:24px; letter-spacing:2px; color:var(--gold); }
+  .sub { color:var(--dim); font-size:13px; }
+  main { display:flex; gap:20px; padding:20px; justify-content:center; flex-wrap:wrap; }
+  .stage { position:relative; }
+  canvas { display:block; background:#05050a; border:3px solid var(--line); image-rendering:pixelated; }
+  .hud { display:flex; gap:16px; margin-top:8px; font-size:14px; flex-wrap:wrap; }
+  .hud b { color:var(--gold); }
+  aside { width:340px; display:flex; flex-direction:column; gap:14px; }
+  .card { background:var(--panel); border:2px solid var(--line); padding:14px; }
+  .card h2 { margin:0 0 10px; font-size:15px; color:var(--gold); text-transform:uppercase; letter-spacing:1px; }
+  button { white-space:nowrap; font-family:inherit; font-size:14px; padding:8px 12px; border:2px solid #000; background:var(--blue); color:#fff; cursor:pointer; box-shadow:3px 3px 0 #000; }
+  button:hover { filter:brightness(1.15); }
+  button:disabled { background:#444; cursor:not-allowed; }
+  button.gold { background:var(--gold); color:#000; }
+  .row { display:flex; justify-content:space-between; margin:4px 0; font-size:14px; }
+  .small { font-size:12px; color:var(--dim); word-break:break-all; }
+  .gear { border:1px solid var(--line); padding:6px 8px; margin:6px 0; display:flex; justify-content:space-between; align-items:center; font-size:13px; }
+  .gear.on { border-color:var(--gold); }
+  .overlay { position:absolute; inset:0; background:rgba(5,5,10,.88); display:none; flex-direction:column; align-items:center; justify-content:center; gap:12px; text-align:center; padding:20px; }
+  .overlay.show { display:flex; }
+  .bar { width:300px; height:16px; background:#222; border:2px solid #000; }
+  .bar > div { height:100%; background:var(--red); transition:width .2s; }
+  .bar.me > div { background:var(--green); }
+  #log a { color:#7aa2ff; }
+</style>
+</head>
+<body>
+<header>
+  <div><h1>SHIFTING VAULTS</h1><div class="sub">Maze-crawler RPG on Sepolia · GLINT token + Gear NFTs</div></div>
+  <div class="sub" id="seedInfo"></div>
+</header>
+
+<main>
+  <div class="stage">
+    <canvas id="c" width="660" height="484"></canvas>
+    <div class="hud">
+      <span>Floor <b id="floor">1</b>/5</span>
+      <span>HP <b id="hp">100</b></span>
+      <span>Chests <b id="chests">0</b></span>
+      <span>Attack <b id="atk">8</b></span>
+      <span class="small">Move: Arrow keys / WASD</span>
+    </div>
+
+    <div class="overlay" id="battle">
+      <h2 style="color:var(--red);margin:0">BOSS: <span id="bossName"></span></h2>
+      <div class="small">Boss HP</div><div class="bar"><div id="bossBar"></div></div>
+      <div class="small">Your HP</div><div class="bar me"><div id="meBar"></div></div>
+      <div id="battleMsg" class="small">Press SPACE or click Attack</div>
+      <button class="gold" id="attackBtn">Attack</button>
+    </div>
+
+    <div class="overlay" id="cleared">
+      <h2 style="color:var(--gold);margin:0" id="clearTitle">FLOOR CLEARED</h2>
+      <div id="clearInfo"></div>
+      <button class="gold" id="claimBtn">Claim GLINT on-chain</button>
+      <button id="nextBtn">Next floor</button>
+      <div class="small" id="claimMsg"></div>
+    </div>
+  </div>
+
+  <aside>
+    <div class="card">
+      <h2>Wallet</h2>
+      <button id="connectBtn">Connect MetaMask</button>
+      <div class="small" id="addr" style="margin-top:8px">Not connected. You can still play; connect to claim rewards.</div>
+    </div>
+    <div class="card">
+      <h2>GLINT (ERC-20)</h2>
+      <div class="row"><span>Balance</span><b id="bal">-</b></div>
+      <div class="row"><span>Ability level</span><b id="lvl">1</b></div>
+      <div class="row"><span>Earned today</span><b id="today">-</b> <span class="small">/ 300 cap</span></div>
+      <button id="upgradeBtn" disabled>Upgrade ability (burn 50 GLINT)</button>
+    </div>
+    <div class="card">
+      <h2>Gear (NFTs)</h2>
+      <div id="gearList" class="small">Connect your wallet to see your gear.</div>
+      <button id="starterBtn" disabled style="margin-top:6px">Claim free starter weapon</button>
+    </div>
+    <div class="card">
+      <h2>Transactions</h2>
+      <div id="log" class="small">No transactions yet.</div>
+    </div>
+  </aside>
+</main>
+
+<script>
+// ===================== CONFIG: paste your deployed addresses here =====================
+const GLINT_ADDRESS = "0xa7592cc3b9f444bb4bab927892c06372d96544f0";
+const GEAR_ADDRESS  = "0xb1fb174e7505480150ea7ef2b0a61d6b550615a7";
+// =======================================================================================
+const SEPOLIA = "0xaa36a7";
+const EXPLORER = "https://sepolia.etherscan.io/tx/";
+const GLINT_ABI = [
+  "function balanceOf(address) view returns (uint256)",
+  "function abilityLevel(address) view returns (uint256)",
+  "function claimedToday(address) view returns (uint256)",
+  "function lastClaimDay(address) view returns (uint256)",
+  "function claimReward(uint256 chests, bool bossKilled) returns (uint256)",
+  "function upgradeAbility()"
+];
+const GEAR_ABI = [
+  "function totalMinted() view returns (uint256)",
+  "function ownerOf(uint256) view returns (address)",
+  "function gear(uint256) view returns (string name, string gearType, string rarity, string ability, uint16 power)",
+  "function claimedStarter(address) view returns (bool)",
+  "function claimStarterGear() returns (uint256)"
+];
+
+// ---------------- Maze (seeded, changes every week) ----------------
+const COLS = 15, ROWS = 11, T = 44;
+const cv = document.getElementById("c"), cx = cv.getContext("2d");
+const week = Math.floor(Date.now() / (7 * 24 * 3600 * 1000));
+document.getElementById("seedInfo").textContent = "Weekly maze seed: " + week;
+
+function rng(seed) { return () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; }; }
+
+let grid, player, chests, boss, floor = 1, hp = 100, chestCount = 0, bossKilled = false;
+let abilityLevel = 1, equipped = null;
+const BOSSES = ["Vault Warden", "Mirror Golem", "Ash Serpent", "Hollow King", "The Shifter"];
+
+function buildFloor() {
+  const r = rng(week * 100 + floor);
+  grid = Array.from({ length: ROWS }, () => Array(COLS).fill(1));
+  const stack = [[1, 1]]; grid[1][1] = 0;
+  while (stack.length) {
+    const [x, y] = stack[stack.length - 1];
+    const dirs = [[2,0],[-2,0],[0,2],[0,-2]].filter(([dx,dy]) => {
+      const nx = x+dx, ny = y+dy; return nx>0 && ny>0 && nx<COLS-1 && ny<ROWS-1 && grid[ny][nx]===1; });
+    if (!dirs.length) { stack.pop(); continue; }
+    const [dx, dy] = dirs[Math.floor(r() * dirs.length)];
+    grid[y+dy/2][x+dx/2] = 0; grid[y+dy][x+dx] = 0; stack.push([x+dx, y+dy]);
+  }
+  player = { x: 1, y: 1 };
+  boss = { x: COLS - 2, y: ROWS - 2 };
+  // chests in dead ends
+  const ends = [];
+  for (let y = 1; y < ROWS - 1; y++) for (let x = 1; x < COLS - 1; x++) {
+    if (grid[y][x] !== 0 || (x === 1 && y === 1) || (x === boss.x && y === boss.y)) continue;
+    const open = [[1,0],[-1,0],[0,1],[0,-1]].filter(([dx,dy]) => grid[y+dy][x+dx] === 0).length;
+    if (open === 1) ends.push({ x, y });
+  }
+  ends.sort(() => r() - 0.5);
+  chests = ends.slice(0, 4);
+  chestCount = 0; bossKilled = false; hp = 100;
+  updateHud(); draw();
+}
+
+function draw() {
+  cx.fillStyle = "#05050a"; cx.fillRect(0, 0, cv.width, cv.height);
+  for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
+    if (grid[y][x] === 1) {
+      cx.fillStyle = "#24244a"; cx.fillRect(x*T, y*T, T, T);
+      cx.fillStyle = "#30305e"; cx.fillRect(x*T+3, y*T+3, T-6, T-6);
+    }
+  }
+  for (const c of chests) {
+    cx.fillStyle = "#8b5a2b"; cx.fillRect(c.x*T+10, c.y*T+14, T-20, T-22);
+    cx.fillStyle = "#ffcc33"; cx.fillRect(c.x*T+19, c.y*T+20, 6, 8);
+  }
+  // boss
+  cx.fillStyle = "#ff4d5e"; cx.fillRect(boss.x*T+6, boss.y*T+6, T-12, T-12);
+  cx.fillStyle = "#000"; cx.fillRect(boss.x*T+13, boss.y*T+15, 6, 6); cx.fillRect(boss.x*T+25, boss.y*T+15, 6, 6);
+  // player
+  cx.fillStyle = "#3ddc84"; cx.fillRect(player.x*T+10, player.y*T+8, T-20, T-16);
+  cx.fillStyle = "#ffcc33"; cx.fillRect(player.x*T+14, player.y*T+4, T-28, 6);
+}
+
+function attackPower() { return 8 + (equipped ? equipped.power : 0) + (abilityLevel - 1) * 3; }
+function updateHud() {
+  floorEl.textContent = floor; hpEl.textContent = hp; chestEl.textContent = chestCount; atkEl.textContent = attackPower();
+}
+const floorEl = document.getElementById("floor"), hpEl = document.getElementById("hp"),
+      chestEl = document.getElementById("chests"), atkEl = document.getElementById("atk");
+
+let inBattle = false, bossHp = 0, bossMax = 0;
+document.addEventListener("keydown", e => {
+  const k = e.key.toLowerCase();
+  if (inBattle) { if (k === " ") { e.preventDefault(); attack(); } return; }
+  if (document.getElementById("cleared").classList.contains("show")) return;
+  const d = { arrowup:[0,-1], w:[0,-1], arrowdown:[0,1], s:[0,1], arrowleft:[-1,0], a:[-1,0], arrowright:[1,0], d:[1,0] }[k];
+  if (!d) return;
+  e.preventDefault();
+  const nx = player.x + d[0], ny = player.y + d[1];
+  if (grid[ny][nx] === 1) return;
+  player = { x: nx, y: ny };
+  const ci = chests.findIndex(c => c.x === nx && c.y === ny);
+  if (ci >= 0) { chests.splice(ci, 1); chestCount++; }
+  if (nx === boss.x && ny === boss.y) startBattle();
+  updateHud(); draw();
+});
+
+function startBattle() {
+  inBattle = true; bossMax = bossHp = 60 + floor * 30;
+  document.getElementById("bossName").textContent = BOSSES[floor - 1];
+  document.getElementById("battleMsg").textContent = "Press SPACE or click Attack";
+  renderBars(); document.getElementById("battle").classList.add("show");
+}
+function renderBars() {
+  document.getElementById("bossBar").style.width = (100 * bossHp / bossMax) + "%";
+  document.getElementById("meBar").style.width = hp + "%";
+}
+function attack() {
+  const dmg = attackPower() + Math.floor(Math.random() * 6);
+  bossHp = Math.max(0, bossHp - dmg);
+  let msg = "You hit for " + dmg + (equipped ? " (" + equipped.ability + ")" : "") + ".";
+  if (bossHp > 0) {
+    const hit = 6 + floor * 2 + Math.floor(Math.random() * 4);
+    hp = Math.max(0, hp - hit); msg += " Boss hits you for " + hit + ".";
+  }
+  document.getElementById("battleMsg").textContent = msg; renderBars(); updateHud();
+  if (bossHp === 0) { inBattle = false; bossKilled = true; document.getElementById("battle").classList.remove("show"); showCleared(); }
+  else if (hp === 0) { inBattle = false; document.getElementById("battle").classList.remove("show"); alertDefeat(); }
+}
+document.getElementById("attackBtn").onclick = attack;
+
+function alertDefeat() {
+  document.getElementById("clearTitle").textContent = "YOU FELL";
+  document.getElementById("clearInfo").textContent = "Equip better gear or upgrade your ability, then try the floor again.";
+  document.getElementById("claimBtn").style.display = "none";
+  document.getElementById("nextBtn").textContent = "Retry floor";
+  document.getElementById("cleared").classList.add("show");
+}
+function showCleared() {
+  const reward = Math.min(300, chestCount * 10 + 50 + 100);
+  document.getElementById("clearTitle").textContent = "FLOOR " + floor + " CLEARED";
+  document.getElementById("clearInfo").innerHTML = chestCount + " chests + floor clear + boss kill = <b style='color:var(--gold)'>" + reward + " GLINT</b><br><span class='small'>(daily cap: 300 GLINT per wallet)</span>";
+  document.getElementById("claimBtn").style.display = "";
+  document.getElementById("claimBtn").disabled = !signer;
+  document.getElementById("claimMsg").textContent = signer ? "" : "Connect your wallet to claim on-chain.";
+  document.getElementById("nextBtn").textContent = floor < 5 ? "Next floor" : "Start new season";
+  document.getElementById("cleared").classList.add("show");
+}
+document.getElementById("nextBtn").onclick = () => {
+  if (bossKilled) floor = floor < 5 ? floor + 1 : 1;
+  document.getElementById("cleared").classList.remove("show");
+  buildFloor();
+};
+
+// ---------------- Web3 ----------------
+let provider, signer, me, glint, gearC;
+const configured = GLINT_ADDRESS.startsWith("0x") && GEAR_ADDRESS.startsWith("0x");
+
+function logTx(label, hash) {
+  const el = document.getElementById("log");
+  if (el.textContent.startsWith("No transactions")) el.innerHTML = "";
+  el.innerHTML = `<div>${label}: <a href="${EXPLORER}${hash}" target="_blank">${hash.slice(0, 18)}…</a></div>` + el.innerHTML;
+}
+
+async function connect() {
+  if (!window.ethereum) { alert("Please install MetaMask first."); return; }
+  if (!configured) { alert("Contract addresses are not set yet in index.html."); return; }
+  provider = new ethers.BrowserProvider(window.ethereum);
+  await provider.send("eth_requestAccounts", []);
+  const net = await provider.getNetwork();
+  if ("0x" + net.chainId.toString(16) !== SEPOLIA) {
+    await window.ethereum.request({ method: "wallet_switchEthereumChain", params: [{ chainId: SEPOLIA }] });
+    provider = new ethers.BrowserProvider(window.ethereum);
+  }
+  signer = await provider.getSigner(); me = await signer.getAddress();
+  glint = new ethers.Contract(GLINT_ADDRESS, GLINT_ABI, signer);
+  gearC = new ethers.Contract(GEAR_ADDRESS, GEAR_ABI, signer);
+  document.getElementById("addr").textContent = "Connected: " + me;
+  document.getElementById("connectBtn").textContent = "Connected";
+  document.getElementById("upgradeBtn").disabled = false;
+  await refresh();
+}
+document.getElementById("connectBtn").onclick = () => connect().catch(e => alert(e.shortMessage || e.message));
+if (window.ethereum) window.ethereum.on?.("accountsChanged", () => location.reload());
+
+async function refresh() {
+  const [bal, lvl, today, lastDay] = await Promise.all([glint.balanceOf(me), glint.abilityLevel(me), glint.claimedToday(me), glint.lastClaimDay(me)]);
+  const day = BigInt(Math.floor(Date.now() / 86400000));
+  document.getElementById("bal").textContent = Number(ethers.formatEther(bal)).toFixed(0);
+  abilityLevel = Number(lvl) || 1;
+  document.getElementById("lvl").textContent = abilityLevel;
+  document.getElementById("today").textContent = lastDay === day ? Number(ethers.formatEther(today)).toFixed(0) : "0";
+  await loadGear(); updateHud();
+}
+
+async function loadGear() {
+  const total = Number(await gearC.totalMinted());
+  const mine = [];
+  for (let id = 0; id < total; id++) {
+    try { if ((await gearC.ownerOf(id)).toLowerCase() === me.toLowerCase()) { const g = await gearC.gear(id); mine.push({ id, name: g.name, type: g.gearType, rarity: g.rarity, ability: g.ability, power: Number(g.power) }); } } catch (e) {}
+  }
+  const list = document.getElementById("gearList");
+  list.innerHTML = mine.length ? "" : "No gear yet. Claim your free starter weapon!";
+  for (const g of mine) {
+    const div = document.createElement("div");
+    div.className = "gear" + (equipped && equipped.id === g.id ? " on" : "");
+    div.innerHTML = `<span><b>${g.name}</b> (ID ${g.id})<br>${g.rarity} ${g.type} · ${g.ability} · Power ${g.power}</span>`;
+    const b = document.createElement("button"); b.textContent = equipped && equipped.id === g.id ? "Equipped" : "Equip";
+    b.onclick = () => { equipped = g; loadGear(); updateHud(); };
+    div.appendChild(b); list.appendChild(div);
+  }
+  document.getElementById("starterBtn").disabled = await gearC.claimedStarter(me);
+}
+
+async function sendTx(label, fn, btn) {
+  btn.disabled = true;
+  try {
+    const tx = await fn(); logTx(label + " (pending)", tx.hash);
+    await tx.wait(); logTx(label + " confirmed", tx.hash); await refresh(); return tx.hash;
+  } catch (e) { alert(e.shortMessage || e.reason || e.message); btn.disabled = false; }
+}
+
+document.getElementById("claimBtn").onclick = async () => {
+  document.getElementById("claimMsg").textContent = "Confirm in MetaMask…";
+  const h = await sendTx("Claim GLINT", () => glint.claimReward(chestCount, bossKilled), document.getElementById("claimBtn"));
+  document.getElementById("claimMsg").textContent = h ? "Claimed! See Transactions." : "";
+};
+document.getElementById("upgradeBtn").onclick = e => sendTx("Upgrade ability (burn)", () => glint.upgradeAbility(), e.target).then(() => e.target.disabled = false);
+document.getElementById("starterBtn").onclick = e => sendTx("Mint starter gear", () => gearC.claimStarterGear(), e.target);
+
+buildFloor();
+</script>
+</body>
+</html>
