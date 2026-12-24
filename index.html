@@ -50,16 +50,9 @@
       <span>HP <b id="hp">100</b></span>
       <span>Chests <b id="chests">0</b></span>
       <span>Attack <b id="atk">8</b></span>
-      <span class="small">Move: Arrow keys / WASD</span>
+      <span>Boss <b id="bossHud">-</b></span>
     </div>
-
-    <div class="overlay" id="battle">
-      <h2 style="color:var(--red);margin:0">BOSS: <span id="bossName"></span></h2>
-      <div class="small">Boss HP</div><div class="bar"><div id="bossBar"></div></div>
-      <div class="small">Your HP</div><div class="bar me"><div id="meBar"></div></div>
-      <div id="battleMsg" class="small">Press SPACE or click Attack</div>
-      <button class="gold" id="attackBtn">Attack</button>
-    </div>
+    <div class="small" style="margin-top:4px">Move: Arrow keys / WASD &nbsp;·&nbsp; Attack: SPACE (stand next to an enemy) &nbsp;·&nbsp; The boss wakes up and hunts you when you get close!</div>
 
     <div class="overlay" id="cleared">
       <h2 style="color:var(--gold);margin:0" id="clearTitle">FLOOR CLEARED</h2>
@@ -126,8 +119,8 @@ document.getElementById("seedInfo").textContent = "Weekly maze seed: " + week;
 
 function rng(seed) { return () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; }; }
 
-let grid, player, chests, boss, floor = 1, hp = 100, chestCount = 0, bossKilled = false;
-let abilityLevel = 1, equipped = null;
+let grid, player, chests, boss, minions, floor = 1, hp = 100, chestCount = 0, bossKilled = false;
+let abilityLevel = 1, equipped = null, running = false, texts = [], lastAttack = 0, lastHurt = 0, hurtFlash = 0;
 const BOSSES = ["Vault Warden", "Mirror Golem", "Ash Serpent", "Hollow King", "The Shifter"];
 
 function buildFloor() {
@@ -142,21 +135,120 @@ function buildFloor() {
     const [dx, dy] = dirs[Math.floor(r() * dirs.length)];
     grid[y+dy/2][x+dx/2] = 0; grid[y+dy][x+dx] = 0; stack.push([x+dx, y+dy]);
   }
-  player = { x: 1, y: 1 };
-  boss = { x: COLS - 2, y: ROWS - 2 };
-  // chests in dead ends
-  const ends = [];
-  for (let y = 1; y < ROWS - 1; y++) for (let x = 1; x < COLS - 1; x++) {
-    if (grid[y][x] !== 0 || (x === 1 && y === 1) || (x === boss.x && y === boss.y)) continue;
-    const open = [[1,0],[-1,0],[0,1],[0,-1]].filter(([dx,dy]) => grid[y+dy][x+dx] === 0).length;
-    if (open === 1) ends.push({ x, y });
+  // open a few extra gaps so the maze has loops (room to run away from the boss)
+  for (let i = 0; i < 10; i++) {
+    const x = 1 + Math.floor(r() * (COLS - 2)), y = 1 + Math.floor(r() * (ROWS - 2));
+    if (grid[y][x] === 1 && ((grid[y][x-1] === 0 && grid[y][x+1] === 0) || (grid[y-1][x] === 0 && grid[y+1][x] === 0))) grid[y][x] = 0;
   }
+  player = { x: 1, y: 1 };
+  const bossMax = 60 + floor * 30;
+  boss = { x: COLS - 2, y: ROWS - 2, hp: bossMax, max: bossMax, awake: false, lastMove: 0, lastHit: 0, flash: 0 };
+  const open = [];
+  for (let y = 1; y < ROWS - 1; y++) for (let x = 1; x < COLS - 1; x++)
+    if (grid[y][x] === 0 && x + y > 6 && !(x === boss.x && y === boss.y)) open.push({ x, y });
+  const ends = open.filter(({x, y}) => [[1,0],[-1,0],[0,1],[0,-1]].filter(([dx,dy]) => grid[y+dy][x+dx] === 0).length === 1);
   ends.sort(() => r() - 0.5);
-  chests = ends.slice(0, 4);
-  chestCount = 0; bossKilled = false; hp = 100;
-  updateHud(); draw();
+  const spare = open.filter(p => !ends.includes(p)).sort(() => r() - 0.5);
+  chests = ends.concat(spare).slice(0, 4);          // dead ends first, any open tile if there are not enough
+  open.sort(() => r() - 0.5);
+  minions = open.filter(p => !chests.some(c => c.x === p.x && c.y === p.y)).slice(0, Math.min(1 + floor, 4))
+    .map(p => ({ x: p.x, y: p.y, hp: 1, lastMove: 0 }));
+  chestCount = 0; bossKilled = false; hp = 100; texts = []; running = true;
+  updateHud();
 }
 
+// ---------------- helpers
+const isWall = (x, y) => grid[y]?.[x] !== 0;
+const dist = (a, b) => Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
+function nextStepTowards(from, to) {          // breadth-first search through the maze
+  const key = (x, y) => y * COLS + x, prev = new Map([[key(from.x, from.y), null]]), q = [from];
+  while (q.length) {
+    const c = q.shift();
+    if (c.x === to.x && c.y === to.y) break;
+    for (const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+      const n = { x: c.x + dx, y: c.y + dy };
+      if (!isWall(n.x, n.y) && !prev.has(key(n.x, n.y))) { prev.set(key(n.x, n.y), c); q.push(n); }
+    }
+  }
+  let step = to, p = prev.get(key(to.x, to.y));
+  if (p === undefined) return from;
+  while (p && !(p.x === from.x && p.y === from.y)) { step = p; p = prev.get(key(p.x, p.y)); }
+  return step;
+}
+function floatText(x, y, msg, color) { texts.push({ x: x * T + T / 2, y: y * T + 6, msg, color, life: 45 }); }
+function attackPower() { return 8 + (equipped ? equipped.power : 0) + (abilityLevel - 1) * 3; }
+const floorEl = document.getElementById("floor"), hpEl = document.getElementById("hp"),
+      chestEl = document.getElementById("chests"), atkEl = document.getElementById("atk"), bossEl = document.getElementById("bossHud");
+function updateHud() {
+  floorEl.textContent = floor; hpEl.textContent = hp; chestEl.textContent = chestCount; atkEl.textContent = attackPower();
+  bossEl.textContent = boss ? `${BOSSES[floor - 1]} ${boss.hp}/${boss.max}` : "-";
+}
+function hurtPlayer(n, now) {
+  hp = Math.max(0, hp - n); lastHurt = now; hurtFlash = 8;
+  floatText(player.x, player.y, "-" + n, "#ff4d5e"); updateHud();
+  if (hp === 0) { running = false; alertDefeat(); }
+}
+
+// ---------------- input: move + attack
+document.addEventListener("keydown", e => {
+  const k = e.key.toLowerCase();
+  if (!running) return;
+  if (k === " ") { e.preventDefault(); attack(); return; }
+  const d = { arrowup:[0,-1], w:[0,-1], arrowdown:[0,1], s:[0,1], arrowleft:[-1,0], a:[-1,0], arrowright:[1,0], d:[1,0] }[k];
+  if (!d) return;
+  e.preventDefault();
+  const nx = player.x + d[0], ny = player.y + d[1];
+  if (isWall(nx, ny) || (boss.hp > 0 && nx === boss.x && ny === boss.y) || minions.some(m => m.x === nx && m.y === ny)) return;
+  player = { x: nx, y: ny };
+  const ci = chests.findIndex(c => c.x === nx && c.y === ny);
+  if (ci >= 0) { chests.splice(ci, 1); chestCount++; floatText(nx, ny, "+10 GLINT", "#ffcc33"); }
+  updateHud();
+});
+
+function attack() {
+  const now = performance.now();
+  if (now - lastAttack < 320) return;
+  lastAttack = now;
+  const m = minions.find(m => dist(m, player) === 1);
+  if (m) { minions = minions.filter(x => x !== m); floatText(m.x, m.y, "POW!", "#3ddc84"); return; }
+  if (dist(boss, player) === 1) {
+    const dmg = attackPower() + Math.floor(Math.random() * 6);
+    boss.hp = Math.max(0, boss.hp - dmg); boss.flash = 6; boss.awake = true;
+    floatText(boss.x, boss.y, "-" + dmg + (equipped ? " " + equipped.ability : ""), "#ffffff");
+    updateHud();
+    if (boss.hp === 0) { running = false; bossKilled = true; setTimeout(showCleared, 400); }
+    return;
+  }
+  floatText(player.x, player.y, "too far", "#8a8aa8");
+}
+
+// ---------------- enemies think every frame
+function update(now) {
+  if (!running) return;
+  // boss wakes up when you come close, then hunts you through the maze
+  if (!boss.awake && dist(boss, player) <= 6) { boss.awake = true; floatText(boss.x, boss.y, "!!", "#ff4d5e"); }
+  const bossDelay = Math.max(260, 520 - floor * 50);
+  if (boss.awake && now - boss.lastMove > bossDelay && dist(boss, player) > 1) {
+    const step = nextStepTowards(boss, player);
+    if (!(step.x === player.x && step.y === player.y) && !minions.some(m => m.x === step.x && m.y === step.y)) { boss.x = step.x; boss.y = step.y; }
+    boss.lastMove = now;
+  }
+  if (dist(boss, player) === 1 && now - boss.lastHit > 800) {
+    boss.lastHit = now; hurtPlayer(6 + floor * 2 + Math.floor(Math.random() * 4), now);
+  }
+  // small vault bats wander and bite when they touch you
+  for (const m of minions) {
+    if (now - m.lastMove > 650) {
+      m.lastMove = now;
+      const opts = [[1,0],[-1,0],[0,1],[0,-1]].map(([dx,dy]) => ({ x: m.x + dx, y: m.y + dy }))
+        .filter(p => !isWall(p.x, p.y) && !(p.x === player.x && p.y === player.y) && !(p.x === boss.x && p.y === boss.y));
+      if (opts.length) Object.assign(m, opts[Math.floor(Math.random() * opts.length)]);
+    }
+    if (dist(m, player) === 1 && now - lastHurt > 700) hurtPlayer(4, now);
+  }
+}
+
+// ---------------- drawing
 function draw() {
   cx.fillStyle = "#05050a"; cx.fillRect(0, 0, cv.width, cv.height);
   for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
@@ -169,61 +261,33 @@ function draw() {
     cx.fillStyle = "#8b5a2b"; cx.fillRect(c.x*T+10, c.y*T+14, T-20, T-22);
     cx.fillStyle = "#ffcc33"; cx.fillRect(c.x*T+19, c.y*T+20, 6, 8);
   }
-  // boss
-  cx.fillStyle = "#ff4d5e"; cx.fillRect(boss.x*T+6, boss.y*T+6, T-12, T-12);
-  cx.fillStyle = "#000"; cx.fillRect(boss.x*T+13, boss.y*T+15, 6, 6); cx.fillRect(boss.x*T+25, boss.y*T+15, 6, 6);
-  // player
-  cx.fillStyle = "#3ddc84"; cx.fillRect(player.x*T+10, player.y*T+8, T-20, T-16);
-  cx.fillStyle = "#ffcc33"; cx.fillRect(player.x*T+14, player.y*T+4, T-28, 6);
-}
-
-function attackPower() { return 8 + (equipped ? equipped.power : 0) + (abilityLevel - 1) * 3; }
-function updateHud() {
-  floorEl.textContent = floor; hpEl.textContent = hp; chestEl.textContent = chestCount; atkEl.textContent = attackPower();
-}
-const floorEl = document.getElementById("floor"), hpEl = document.getElementById("hp"),
-      chestEl = document.getElementById("chests"), atkEl = document.getElementById("atk");
-
-let inBattle = false, bossHp = 0, bossMax = 0;
-document.addEventListener("keydown", e => {
-  const k = e.key.toLowerCase();
-  if (inBattle) { if (k === " ") { e.preventDefault(); attack(); } return; }
-  if (document.getElementById("cleared").classList.contains("show")) return;
-  const d = { arrowup:[0,-1], w:[0,-1], arrowdown:[0,1], s:[0,1], arrowleft:[-1,0], a:[-1,0], arrowright:[1,0], d:[1,0] }[k];
-  if (!d) return;
-  e.preventDefault();
-  const nx = player.x + d[0], ny = player.y + d[1];
-  if (grid[ny][nx] === 1) return;
-  player = { x: nx, y: ny };
-  const ci = chests.findIndex(c => c.x === nx && c.y === ny);
-  if (ci >= 0) { chests.splice(ci, 1); chestCount++; }
-  if (nx === boss.x && ny === boss.y) startBattle();
-  updateHud(); draw();
-});
-
-function startBattle() {
-  inBattle = true; bossMax = bossHp = 60 + floor * 30;
-  document.getElementById("bossName").textContent = BOSSES[floor - 1];
-  document.getElementById("battleMsg").textContent = "Press SPACE or click Attack";
-  renderBars(); document.getElementById("battle").classList.add("show");
-}
-function renderBars() {
-  document.getElementById("bossBar").style.width = (100 * bossHp / bossMax) + "%";
-  document.getElementById("meBar").style.width = hp + "%";
-}
-function attack() {
-  const dmg = attackPower() + Math.floor(Math.random() * 6);
-  bossHp = Math.max(0, bossHp - dmg);
-  let msg = "You hit for " + dmg + (equipped ? " (" + equipped.ability + ")" : "") + ".";
-  if (bossHp > 0) {
-    const hit = 6 + floor * 2 + Math.floor(Math.random() * 4);
-    hp = Math.max(0, hp - hit); msg += " Boss hits you for " + hit + ".";
+  for (const m of minions) {      // bats
+    const bx = m.x*T, by = m.y*T, wing = Math.sin(performance.now() / 90) * 4;
+    cx.fillStyle = "#b06cff"; cx.fillRect(bx+15, by+16, 14, 12);
+    cx.fillRect(bx+5, by+16+wing, 10, 6); cx.fillRect(bx+29, by+16-wing, 10, 6);
+    cx.fillStyle = "#fff"; cx.fillRect(bx+18, by+19, 3, 3); cx.fillRect(bx+23, by+19, 3, 3);
   }
-  document.getElementById("battleMsg").textContent = msg; renderBars(); updateHud();
-  if (bossHp === 0) { inBattle = false; bossKilled = true; document.getElementById("battle").classList.remove("show"); showCleared(); }
-  else if (hp === 0) { inBattle = false; document.getElementById("battle").classList.remove("show"); alertDefeat(); }
+  if (boss.hp > 0) {
+    const bx = boss.x*T, by = boss.y*T;
+    cx.fillStyle = boss.flash > 0 ? "#ffffff" : (boss.awake ? "#ff4d5e" : "#a8323d");
+    cx.fillRect(bx+4, by+4, T-8, T-8);
+    cx.fillStyle = "#000"; cx.fillRect(bx+12, by+14, 7, 7); cx.fillRect(bx+25, by+14, 7, 7);
+    if (boss.awake) { cx.fillRect(bx+13, by+30, 18, 4); }
+    cx.fillStyle = "#300"; cx.fillRect(bx+2, by-4, T-4, 5);           // boss health bar
+    cx.fillStyle = "#ff4d5e"; cx.fillRect(bx+2, by-4, (T-4) * boss.hp / boss.max, 5);
+    if (boss.flash > 0) boss.flash--;
+  }
+  const px = player.x*T, py = player.y*T;
+  cx.fillStyle = hurtFlash > 0 ? "#ff4d5e" : "#3ddc84"; cx.fillRect(px+10, py+8, T-20, T-16);
+  cx.fillStyle = "#ffcc33"; cx.fillRect(px+14, py+4, T-28, 6);
+  if (equipped) { cx.fillStyle = "#e8e8f0"; cx.fillRect(px+T-12, py+12, 4, 20); }
+  if (hurtFlash > 0) hurtFlash--;
+  cx.textAlign = "center"; cx.font = "bold 14px Courier New";
+  for (const t of texts) { cx.globalAlpha = Math.min(1, t.life / 20); cx.fillStyle = t.color; cx.fillText(t.msg, t.x, t.y); t.y -= 0.6; t.life--; }
+  cx.globalAlpha = 1; texts = texts.filter(t => t.life > 0);
+  if (boss.awake && running && boss.hp > 0) { cx.fillStyle = "#ff4d5e"; cx.font = "bold 13px Courier New"; cx.textAlign = "left"; cx.fillText(BOSSES[floor - 1] + " is hunting you!", 8, 16); }
 }
-document.getElementById("attackBtn").onclick = attack;
+function loop(now) { update(now); draw(); requestAnimationFrame(loop); }
 
 function alertDefeat() {
   document.getElementById("clearTitle").textContent = "YOU FELL";
@@ -325,6 +389,7 @@ document.getElementById("upgradeBtn").onclick = e => sendTx("Upgrade ability (bu
 document.getElementById("starterBtn").onclick = e => sendTx("Mint starter gear", () => gearC.claimStarterGear(), e.target);
 
 buildFloor();
+requestAnimationFrame(loop);
 </script>
 </body>
 </html>
